@@ -21,6 +21,7 @@ Examples
 """
 
 import argparse
+import inspect
 import math
 import os
 import random
@@ -58,6 +59,19 @@ def build_messages(row, refs, ref_chars):
     return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
 
 
+def fit_prompt(tok, row, refs, ref_chars, limit):
+    """Chat prompt whose length is <= limit tokens. If too long, use fewer / shorter references;
+    the system message, the question and 'Answer in <lang>:' are never cut."""
+    for n in range(len(refs), -1, -1):
+        for chars in ([ref_chars, ref_chars // 2] if n else [ref_chars]):
+            prompt = tok.apply_chat_template(build_messages(row, refs[:n], chars), tokenize=False,
+                                             add_generation_prompt=True)
+            ids = tok(prompt, add_special_tokens=False)["input_ids"]
+            if len(ids) <= limit:
+                return prompt, ids
+    return prompt, ids  # question alone is longer than the limit (very rare)
+
+
 def subsample(rows, per_lang, seed):
     if not per_lang:
         return rows
@@ -84,11 +98,8 @@ def load_model(args):
 def train(args, tok, model, dtype, train_rows, train_refs, dev_rows, dev_refs):
     def encode(item):
         row, refs = item
-        prompt = tok.apply_chat_template(build_messages(row, refs, args.ref_chars),
-                                         tokenize=False, add_generation_prompt=True)
-        p_ids = tok(prompt, add_special_tokens=False)["input_ids"]
         a_ids = tok(row["answer"] + tok.eos_token, add_special_tokens=False)["input_ids"][:args.max_answer_tokens]
-        p_ids = p_ids[-(args.max_length - len(a_ids)):]  # keep the end of the prompt (the question)
+        _, p_ids = fit_prompt(tok, row, refs, args.ref_chars, args.max_length - len(a_ids))
         return {"input_ids": p_ids + a_ids, "labels": [-100] * len(p_ids) + a_ids}
 
     def collate(feats):
@@ -112,17 +123,22 @@ def train(args, tok, model, dtype, train_rows, train_refs, dev_rows, dev_refs):
     model.print_trainable_parameters()
     steps = math.ceil(len(train_ds) / (args.batch_size * args.grad_accum)) * args.epochs
 
+    ta_kwargs = dict(
+        output_dir=args.output_dir, per_device_train_batch_size=args.batch_size,
+        per_device_eval_batch_size=args.batch_size, gradient_accumulation_steps=args.grad_accum,
+        learning_rate=args.lr, num_train_epochs=args.epochs, lr_scheduler_type="cosine",
+        warmup_steps=int(0.03 * steps), eval_strategy="epoch", save_strategy="epoch",
+        save_total_limit=1, load_best_model_at_end=True, metric_for_best_model="eval_loss",
+        logging_steps=20, bf16=dtype == torch.bfloat16, fp16=dtype == torch.float16,
+        report_to="none", seed=args.seed, remove_unused_columns=False, gradient_checkpointing=True)
+    # transformers versions differ in which options exist: drop any this version doesn't know
+    known = set(inspect.signature(TrainingArguments.__init__).parameters)
+    dropped = [k for k in ta_kwargs if k not in known]
+    if dropped:
+        print("note: this transformers version has no", dropped, "- skipped")
     trainer = Trainer(
         model=model, data_collator=collate, train_dataset=train_ds, eval_dataset=dev_ds,
-        args=TrainingArguments(
-            output_dir=args.output_dir, per_device_train_batch_size=args.batch_size,
-            per_device_eval_batch_size=args.batch_size, gradient_accumulation_steps=args.grad_accum,
-            learning_rate=args.lr, num_train_epochs=args.epochs, lr_scheduler_type="cosine",
-            warmup_steps=int(0.03 * steps), eval_strategy="epoch", save_strategy="epoch",
-            save_total_limit=1, load_best_model_at_end=True, metric_for_best_model="eval_loss",
-            logging_steps=20, bf16=dtype == torch.bfloat16, fp16=dtype == torch.float16,
-            report_to="none", seed=args.seed, remove_unused_columns=False,
-            group_by_length=True, gradient_checkpointing=True))
+        args=TrainingArguments(**{k: v for k, v in ta_kwargs.items() if k in known}))
     trainer.train()
     model.save_pretrained(os.path.join(args.output_dir, "adapter"))
     return model
@@ -133,14 +149,12 @@ def generate(args, tok, model, rows, refs):
     model.eval()
     model.config.use_cache = True
     tok.padding_side = "left"
-    prompts = [tok.apply_chat_template(build_messages(r, f, args.ref_chars), tokenize=False,
-                                       add_generation_prompt=True) for r, f in zip(rows, refs)]
+    prompts = [fit_prompt(tok, r, f, args.ref_chars, args.max_length)[0] for r, f in zip(rows, refs)]
     order = sorted(range(len(rows)), key=lambda i: len(prompts[i]))  # similar lengths together = faster
     answers, t0 = {}, time.time()
     for b in range(0, len(order), args.gen_batch_size):
         idx = order[b:b + args.gen_batch_size]
-        enc = tok([prompts[i] for i in idx], return_tensors="pt", padding=True, truncation=True,
-                  max_length=args.max_length, add_special_tokens=False).to(model.device)
+        enc = tok([prompts[i] for i in idx], return_tensors="pt", padding=True, add_special_tokens=False).to(model.device)
         out = model.generate(**enc, max_new_tokens=args.max_new_tokens, do_sample=False,
                              repetition_penalty=1.1, pad_token_id=tok.pad_token_id)
         for i, text in zip(idx, tok.batch_decode(out[:, enc["input_ids"].shape[1]:], skip_special_tokens=True)):
